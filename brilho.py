@@ -197,17 +197,35 @@ class MonitorSimulado:
         print(f"[simulado] {self.nome} -> {valor}%")
 
 
-def detectar_monitores(cfg, simular=False, tentativas=1):
+def _nome_monitor(cfg, i):
     nomes = cfg.get("nomes_monitores") or []
+    return nomes[i] if i < len(nomes) and nomes[i] else f"Monitor {i + 1}"
 
-    def nome(i):
-        return nomes[i] if i < len(nomes) else f"Monitor {i + 1}"
 
+def enumerar_monitores(cfg):
+    """Lista os monitores que respondem via DDC/CI. Pode lançar exceção se a
+    consulta ao sistema falhar; monitores que não respondem são ignorados."""
+    from monitorcontrol import get_monitors
+    encontrados = []
+    for mon in get_monitors():
+        candidato = MonitorDDC(mon, _nome_monitor(cfg, len(encontrados)))
+        for _ in range(2):  # DDC/CI às vezes falha na 1ª leitura
+            try:
+                candidato.ler()  # telas sem DDC/CI (ex.: a do notebook) falham aqui
+                encontrados.append(candidato)
+                break
+            except Exception:
+                time.sleep(0.2)
+    return encontrados
+
+
+def detectar_monitores(cfg, simular=False, tentativas=1):
     if simular:
-        return [MonitorSimulado(nome(0), 70), MonitorSimulado(nome(1), 40)]
+        return [MonitorSimulado(_nome_monitor(cfg, 0), 70), MonitorSimulado(_nome_monitor(cfg, 1), 40)]
 
     try:
-        from monitorcontrol import get_monitors
+        from monitorcontrol import get_monitors  # garante que a biblioteca existe
+        del get_monitors
     except ImportError:
         falhar("Instale as dependências: pip install -r requirements.txt")
 
@@ -216,18 +234,10 @@ def detectar_monitores(cfg, simular=False, tentativas=1):
         if tentativa:
             time.sleep(5)
         try:
-            lista = get_monitors()
+            encontrados = enumerar_monitores(cfg)
         except Exception as e:
             erro = e
             continue
-        encontrados = []
-        for mon in lista:
-            candidato = MonitorDDC(mon, nome(len(encontrados)))
-            try:
-                candidato.ler()  # telas sem DDC/CI (ex.: a do notebook) falham aqui
-            except Exception:
-                continue
-            encontrados.append(candidato)
         if encontrados:
             return encontrados
 
@@ -254,24 +264,39 @@ class Controlador:
     DDC/CI é lento (dezenas a centenas de ms por comando). Para a interface
     não travar, os pedidos vão para uma fila; se chegarem vários pedidos para
     o mesmo monitor antes de serem aplicados, só o último é enviado.
+
+    No Windows, a conexão com um monitor pode ficar inválida (o monitor entrou
+    em suspensão, foi desligado, trocou de entrada, o driver reiniciou...).
+    Quando um comando falha, os monitores são detectados de novo e o comando
+    é repetido. Logo após iniciar, a detecção também é refeita algumas vezes,
+    para incluir monitores que demoram a responder depois do boot.
     """
 
-    def __init__(self, monitores, passo=10):
+    def __init__(self, monitores, passo=10, redetectar=None):
         self.monitores = monitores
         self.passo = passo
-        self.valores = []
-        for m in monitores:
-            try:
-                self.valores.append(m.ler())
-            except Exception:
-                self.valores.append(50)
+        self.redetectar = redetectar  # função que devolve a lista atual de monitores
+        self.versao = 0               # muda quando a lista de monitores muda
+        self.avisos = queue.Queue()   # mensagens para mostrar ao usuário
+        self._com_falha = set()
+        self._ddc = threading.Lock()  # um comando DDC/CI por vez
+        self.valores = [self._ler(m) for m in monitores]
         self._pendentes = {}
         self._cond = threading.Condition()
         threading.Thread(target=self._trabalhador, daemon=True).start()
 
+    @staticmethod
+    def _ler(monitor, padrao=50):
+        try:
+            return monitor.ler()
+        except Exception:
+            return padrao
+
     def definir(self, indice, valor):
         valor = max(0, min(100, int(round(valor))))
         with self._cond:
+            if indice >= len(self.valores):
+                return
             self.valores[indice] = valor
             self._pendentes[indice] = valor
             self._cond.notify()
@@ -288,16 +313,94 @@ class Controlador:
         for i, atual in enumerate(list(self.valores)):
             self.definir(i, atual + sinal * self.passo)
 
+    # ---- detecção e reconexão ----
+
+    def atualizar_monitores(self, manual=False):
+        """Detecta os monitores de novo. Retorna True se conseguiu."""
+        if not self.redetectar:  # modo --simular
+            if manual:
+                self.avisos.put(f"{len(self.monitores)} monitor(es) encontrado(s): "
+                                + ", ".join(m.nome for m in self.monitores))
+            return True
+        with self._ddc:
+            try:
+                novos = self.redetectar()
+            except Exception as e:
+                if manual:
+                    self.avisos.put(f"Não foi possível detectar os monitores: {e}")
+                return False
+            if not novos:
+                if manual:
+                    self.avisos.put("Nenhum monitor respondeu via DDC/CI.")
+                return False
+            antes = len(self.monitores)
+            if len(novos) == antes:
+                # Mesma quantidade: só renova as conexões, mantendo nomes e valores.
+                for atual, novo in zip(self.monitores, novos):
+                    atual.__dict__.update({k: v for k, v in novo.__dict__.items() if k != "nome"})
+            else:
+                with self._cond:
+                    self.monitores = novos
+                    self.valores = [self._ler(m) for m in novos]
+                    self._pendentes.clear()
+                self.versao += 1
+                if novos and len(novos) > antes:
+                    self.avisos.put(f"Monitor detectado: agora são {len(novos)} monitores.")
+            if manual:
+                self.avisos.put(f"{len(self.monitores)} monitor(es) encontrado(s): "
+                                + ", ".join(m.nome for m in self.monitores))
+            return True
+
+    def procurar_por_um_tempo(self, vezes=12, intervalo=10):
+        """Após iniciar, refaz a detecção algumas vezes caso apareça mais um monitor."""
+        def tarefa():
+            for _ in range(vezes):
+                time.sleep(intervalo)
+                if not self.redetectar:
+                    return
+                try:
+                    with self._ddc:
+                        quantidade = len(self.redetectar())
+                except Exception:
+                    continue
+                if quantidade > len(self.monitores):
+                    self.atualizar_monitores()
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    def _enviar(self, indice, valor):
+        with self._ddc:
+            self.monitores[indice].definir(valor)
+
     def _trabalhador(self):
         while True:
             with self._cond:
                 while not self._pendentes:
                     self._cond.wait()
                 indice, valor = self._pendentes.popitem()
+            if indice >= len(self.monitores):
+                continue
             try:
-                self.monitores[indice].definir(valor)
+                self._enviar(indice, valor)
+                self._com_falha.discard(indice)
+                continue
             except Exception as e:
-                print(f"Falha ao ajustar {self.monitores[indice].nome}: {e}")
+                erro = e
+            # Falhou: reconecta e tenta mais uma vez
+            time.sleep(0.3)
+            if self.atualizar_monitores() and indice < len(self.monitores):
+                try:
+                    self._enviar(indice, valor)
+                    self._com_falha.discard(indice)
+                    continue
+                except Exception as e:
+                    erro = e
+            nome = self.monitores[indice].nome if indice < len(self.monitores) else f"Monitor {indice + 1}"
+            print(f"Falha ao ajustar {nome}: {erro}")
+            if indice not in self._com_falha:  # avisa uma vez até voltar a funcionar
+                self._com_falha.add(indice)
+                self.avisos.put(
+                    f"O monitor \"{nome}\" não respondeu ao ajuste de brilho.\n"
+                    "Verifique se ele está ligado e com DDC/CI ativado.")
 
 
 # --------------------------------------------------------------------------
@@ -728,6 +831,7 @@ class App:
 
         self.janela_config = None
         self.quadro = None
+        self._versao = ctrl.versao
         self.construir()
         self.sincronizar()
 
@@ -765,6 +869,7 @@ class App:
             pystray.MenuItem(f"Diminuir {ctrl.passo}%", lambda: ctrl.ajustar(-1)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Configurações…", lambda: pedidos.put("config")),
+            pystray.MenuItem("Detectar monitores novamente", lambda: pedidos.put("redetectar")),
         ]
         if sys.platform == "win32":
             itens.append(pystray.MenuItem("Iniciar com o Windows", alternar_autostart,
@@ -862,6 +967,17 @@ class App:
         r.after(200, lambda: r.attributes("-topmost", False))
         r.focus_force()
 
+    def notificar(self, mensagem):
+        """Balão na bandeja (ou caixa de diálogo, se não houver bandeja)."""
+        if self.bandeja:
+            try:
+                self.bandeja.notify(mensagem, "Controle de Brilho")
+                return
+            except Exception:
+                pass
+        from tkinter import messagebox
+        messagebox.showinfo("Controle de Brilho", mensagem, parent=self.raiz)
+
     def sair(self):
         if self.bandeja:
             self.bandeja.stop()
@@ -878,9 +994,28 @@ class App:
                 self.mostrar()
             elif pedido == "config":
                 self.abrir_config()
+            elif pedido == "redetectar":
+                threading.Thread(target=lambda: self.ctrl.atualizar_monitores(manual=True),
+                                 daemon=True).start()
             elif pedido == "sair":
                 self.sair()
                 return
+
+        if self.ctrl.versao != self._versao:  # monitores mudaram: refaz a janela e o menu
+            self._versao = self.ctrl.versao
+            self.construir()
+            if self.bandeja:
+                self.bandeja.menu = self._menu_bandeja()
+
+        mensagens = []
+        while True:
+            try:
+                mensagens.append(self.ctrl.avisos.get_nowait())
+            except queue.Empty:
+                break
+        if mensagens:
+            # depois de redesenhar, para a caixa de diálogo não travar a atualização
+            self.raiz.after(50, lambda m="\n\n".join(mensagens): self.notificar(m))
 
         valores = list(self.ctrl.valores)
         if valores != self._ultimo:
@@ -1277,7 +1412,9 @@ def main():
     if sys.platform == "win32" and not args.simular:
         definir_autostart(bool(cfg.get("iniciar_com_windows", True)))
 
-    ctrl = Controlador(monitores, cfg.get("passo", 10))
+    redetectar = None if args.simular else (lambda: enumerar_monitores(cfg))
+    ctrl = Controlador(monitores, cfg.get("passo", 10), redetectar)
+    ctrl.procurar_por_um_tempo()
     atalhos = GerenciadorAtalhos(ctrl)
     atalhos.carregar(cfg)
 

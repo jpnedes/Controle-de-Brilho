@@ -118,7 +118,14 @@ ControleBrilho.exe --simular        # testa a interface sem mexer nos monitores
 ## Problemas comuns
 
 - **"Nenhum monitor com DDC/CI encontrado"**: o DDC/CI está desligado no OSD do monitor, ou o cabo, dock ou adaptador não repassa os comandos. Docks USB-C e adaptadores DisplayLink costumam bloquear; a conexão direta por **HDMI** ou **DisplayPort** é a mais confiável.
-- **Só um monitor muda**: o outro provavelmente está com o DDC/CI desligado.
+- **Um monitor parou de responder** (o outro continua funcionando):
+  1. Clique com o botão direito no ☀️ → **Detectar monitores novamente**. O balão mostra quais monitores foram encontrados.
+  2. Confira no menu (OSD) desse monitor se o **DDC/CI** continua ativado. Alguns monitores desligam o DDC/CI depois de uma atualização de firmware ou de um "reset de fábrica".
+  3. Em alguns monitores, modos de imagem como **HDR**, **brilho/contraste dinâmico**, **modo econômico** ou **sensor de luz** travam o brilho. Desative esses modos no monitor e, se for o caso, o **HDR** em *Configurações do Windows → Sistema → Tela*.
+  4. Depois de formatar o PC, instale o **driver da placa de vídeo** (NVIDIA, AMD ou Intel). Com o driver genérico do Windows, o DDC/CI costuma não funcionar.
+  5. Docks USB-C, adaptadores e alguns cabos HDMI baratos bloqueiam o DDC/CI. Teste com HDMI ou DisplayPort direto na placa de vídeo.
+
+  Desde a versão 1.1.2, o programa se reconecta sozinho quando um monitor sai da suspensão ou é religado, e avisa na bandeja se mesmo assim ele não responder.
 - **Um atalho não funciona**: outro programa pode estar usando a mesma combinação. Troque-a em **⚙ Configurações…**.
 - **Erro "Permission denied … config.json"** (versão 1.1.0 ou anterior): acontecia com o programa em `C:\Program Files`. Atualize para a versão mais recente.
 - **A tela do notebook não aparece**: é esperado, porque telas internas não usam DDC/CI.
